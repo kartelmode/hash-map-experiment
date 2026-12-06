@@ -5,293 +5,235 @@ import internal.AsciiString;
 import internal.DataPayload;
 import internal.FixedSizeQueue;
 
-import static internal.UnsafeAccess.UNSAFE;
-import static internal.UnsafeAccess.copyMemory;
-import static sun.misc.Unsafe.ARRAY_BYTE_BASE_OFFSET;
+import java.lang.ref.Cleaner;
 
+import static internal.UnsafeAccess.UNSAFE;
+import static internal.UnsafeAccess.bytesEqual;
+
+/**
+ * Linear probing with the whole key copied into the table: one off-heap block per slot,
+ * {@code [hash:int, len:int, key bytes]}, block size = next power of 2 of {@code maxKeyLength + 8}, aligned to a cache line.
+ * <ul>
+ *     <li>A miss or a mismatch reads only the block (hash and length in one {@code long}); {@code hash == 0} marks an empty
+ *     slot, so probing never touches {@code entries}.</li>
+ *     <li>A hit compares the key inside the block: no dereference; {@code entries[slot]} is read only to return the payload.</li>
+ *     <li>Backward-shift deletion moves blocks using the stored hash: no key is read and no hash is recomputed.</li>
+ * </ul>
+ * Keys longer than {@code maxKeyLength} are rejected by {@link #putIfEmpty}.
+ */
 public class RawLinearProbingHashMap implements Cache {
     public static final int MIN_CAPACITY = 16;
     public static final int DEFAULT_LOAD_FACTOR = 50;
-    public static final int DEFAULT_MAX_KEY_LENGTH = 64;
-    protected final int loadFactor;
-    protected static final int NULL = Integer.MIN_VALUE;
-    protected final HashCodeComputer hashCodeComputer;
+    public static final int DEFAULT_MAX_KEY_LENGTH = 56; // 64 B blocks
 
-    protected int count = 0;
-    protected long collisions = 0;
-    protected int maxKeyLength = 0;
+    private static final int HEADER = 8; // hash:int, len:int
+    private static final int CACHE_LINE = 64;
+    private static final Cleaner CLEANER = Cleaner.create();
 
-    protected DataPayload[] entries;
-    protected int lengthMask;
+    private final HashCodeComputer hashCodeComputer;
+    private final int loadFactor;
+    private final int maxKeyLength;
+    private final int blockShift;
+    private final FixedSizeQueue<DataPayload> inactiveDataQueue; // contains most recent inactive orders
+    private final OffHeap memory = new OffHeap();
 
-    // array keys is divided by blocks length of maxKeyLength. Each block contains 4 bytes for length of the key and key itself in [4; maxKeyLength) range
-    protected byte[] keys;
+    private long base;              // cache-line aligned address of block 0
+    private DataPayload[] entries;  // payload per slot
+    private int lengthMask;
+    private int threshold;
+    private int count;
 
-    protected final FixedSizeQueue<DataPayload> inactiveDataQueue; // contains most recent inactive orders
+    /** Owns the off-heap table, so that it is freed when the map is collected. */
+    private static final class OffHeap implements Runnable {
+        long address;
 
-    public RawLinearProbingHashMap(int activeDataCount, int maxInactiveDataCount, HashCodeComputer hashCodeComputer) {
-        this(activeDataCount, maxInactiveDataCount, hashCodeComputer, DEFAULT_LOAD_FACTOR, DEFAULT_MAX_KEY_LENGTH);
+        @Override
+        public void run() {
+            UNSAFE.freeMemory(address);
+        }
     }
 
-    public RawLinearProbingHashMap(int activeDataCount, int maxInactiveDataCount, HashCodeComputer hashCodeComputer, int loadFactor, int maxKeyLength) {
+    public RawLinearProbingHashMap(int activeDataCount, int maxInactiveDataCount, HashCodeComputer hashCodeComputer) {
         this(hashCodeComputer, LinearProbingHashMap.defaultTableCapacity(activeDataCount, maxInactiveDataCount),
-                maxInactiveDataCount, loadFactor, maxKeyLength);
+                maxInactiveDataCount, DEFAULT_LOAD_FACTOR, DEFAULT_MAX_KEY_LENGTH);
     }
 
     /** A map with exactly {@code tableCapacity} slots, resized only when the load reaches {@code maxLoadFactorPercent}%. */
     public static RawLinearProbingHashMap withTableCapacity(int tableCapacity, int maxInactiveDataCount,
-                                                            HashCodeComputer hashCodeComputer, int maxLoadFactorPercent) {
+                                                            HashCodeComputer hashCodeComputer, int maxLoadFactorPercent,
+                                                            int maxKeyLength) {
         return new RawLinearProbingHashMap(hashCodeComputer, tableCapacity, maxInactiveDataCount, maxLoadFactorPercent,
-                DEFAULT_MAX_KEY_LENGTH);
+                maxKeyLength);
     }
 
-    /**
-     * @param tableCapacity exact number of slots (power of 2); the table is not doubled
-     * @param loadFactor the table is resized when size reaches {@code tableCapacity * loadFactor / 100}
-     */
-    protected RawLinearProbingHashMap(HashCodeComputer hashCodeComputer, int tableCapacity, int maxInactiveDataCount, int loadFactor, int maxKeyLength) {
-        if (tableCapacity < MIN_CAPACITY || Integer.bitCount(tableCapacity) != 1) {
+    protected RawLinearProbingHashMap(HashCodeComputer hashCodeComputer, int tableCapacity, int maxInactiveDataCount,
+                                      int loadFactor, int maxKeyLength) {
+        if (tableCapacity < MIN_CAPACITY || Integer.bitCount(tableCapacity) != 1)
             throw new IllegalArgumentException("tableCapacity must be a power of 2 and >= " + MIN_CAPACITY + ": " + tableCapacity);
-        }
+        if (loadFactor <= 0 || loadFactor >= 100)
+            throw new IllegalArgumentException("loadFactor must be in (0, 100): " + loadFactor);
+        if (maxKeyLength <= 0 || maxKeyLength > CACHE_LINE * 16)
+            throw new IllegalArgumentException("maxKeyLength must be in (0, " + CACHE_LINE * 16 + "]: " + maxKeyLength);
 
-        if (Integer.bitCount(maxKeyLength) != 1) {
-            throw new IllegalArgumentException("maxKeyLength must be a power of 2");
-        }
-
-        if (loadFactor <= 0 || loadFactor > 100) {
-            throw new IllegalArgumentException("loadFactor must be between 0 and 100");
-        }
-
-        if (maxKeyLength < 32) {
-            throw new IllegalArgumentException("maxKeyLength must be at least 32");
-        }
-
+        this.hashCodeComputer = hashCodeComputer;
         this.loadFactor = loadFactor;
         this.maxKeyLength = maxKeyLength;
-
+        this.blockShift = 32 - Integer.numberOfLeadingZeros(maxKeyLength + HEADER - 1); // ceil(log2(maxKeyLength + 8))
+        this.inactiveDataQueue = new FixedSizeQueue<>(maxInactiveDataCount);
         allocTable(tableCapacity);
-        inactiveDataQueue = new FixedSizeQueue<>(maxInactiveDataCount);
-        this.hashCodeComputer = hashCodeComputer;
+        CLEANER.register(this, memory);
     }
 
-    private int getKeyId(int idx) {
-        return idx * maxKeyLength;
-    }
-
-    private int getKeyLength(int idx) {
-        return UNSAFE.getInt(keys, ARRAY_BYTE_BASE_OFFSET + (long) idx * maxKeyLength);
-    }
-
-    private boolean compareKeys(AsciiString key, int idx) {
-        int length = getKeyLength(idx);
-        if (key.getLength() != length) {
-            return false;
-        }
-        byte[] keyArray = key.getArray();
-        long keyAddress = key.getAddress();
-
-        int i = 0;
-        long offset = ARRAY_BYTE_BASE_OFFSET + getKeyId(idx) + 4;
-        while (i + 8 <= length) {
-            long lhs = UNSAFE.getLong(keyArray, keyAddress + i);
-            long rhs = UNSAFE.getLong(keys, offset + i);
-
-            if (lhs != rhs) {
-                return false;
-            }
-            i += 8;
-        }
-        while (i + 4 <= length) {
-            int lhs = UNSAFE.getInt(keyArray, keyAddress + i);
-            int rhs = UNSAFE.getInt(keys, offset + i);
-
-            if (lhs != rhs) {
-                return false;
-            }
-            i += 4;
-        }
-
-        while (i + 2 <= length) {
-            short lhs = UNSAFE.getShort(keyArray, keyAddress + i);
-            short rhs = UNSAFE.getShort(keys, offset + i);
-
-            if (lhs != rhs) {
-                return false;
-            }
-            i += 2;
-        }
-
-        return i == length || UNSAFE.getByte(keyArray, keyAddress + i) == UNSAFE.getByte(keys, offset + i);
-    }
-
-    private int nextFree(int idx) {
-        int attempts = 0;
-        while (attempts < entries.length && isFilled(idx)) {
-            idx = (idx + 1) & lengthMask;
-            attempts++;
-        }
-        collisions += (attempts > 0 ? 1 : 0);
-        return idx;
-    }
-
-    private void copyKey(AsciiString key, int idx) {
-        byte[] keyArray = key.getArray();
-        long keyAddress = key.getAddress();
-        int length = key.getLength();
-
-        UNSAFE.putInt(keys, ARRAY_BYTE_BASE_OFFSET + getKeyId(idx), length);
-        copyMemory(keyArray, keyAddress, keys, ARRAY_BYTE_BASE_OFFSET + getKeyId(idx) + 4, length);
-    }
-
-    private void setEntry(DataPayload entry, AsciiString key, int idx) {
-        entry.setInCachePosition(idx);
-        entries[idx] = entry;
-        copyKey(key, idx);
-    }
-
-    protected void allocTable(int cap) {
+    private void allocTable(int cap) {
+        final long bytes = (long) cap << blockShift;
+        final long address = UNSAFE.allocateMemory(bytes + CACHE_LINE);
+        UNSAFE.setMemory(address, bytes + CACHE_LINE, (byte) 0);
+        memory.address = address;
+        base = (address + CACHE_LINE - 1) & -CACHE_LINE;
         entries = new DataPayload[cap];
-        keys = new byte[cap * maxKeyLength];
         lengthMask = cap - 1;
+        threshold = Math.max(1, Math.min(cap - 1, (int) ((long) cap * loadFactor / 100)));
     }
 
-    protected void resizeTable(int newSize) {
-        final int curLength = entries.length;
-        final DataPayload[] saveOrders = entries;
+    private long block(int idx) {
+        return base + ((long) idx << blockShift);
+    }
 
-        allocTable(newSize);
-        count = 0;
+    /** {@code hash} in the low half, {@code len} in the high half: the header as one {@code getLong} reads it. */
+    private static long header(int hash, int len) {
+        return ((long) len << 32) | (hash & 0xFFFF_FFFFL);
+    }
 
-        for (int i = 0; i < curLength; i++) {
-            if (saveOrders[i] != null) {
-                putNewNoSpaceCheck(saveOrders[i]);
-            }
+    /** The key's hash as stored: never 0, which marks an empty slot. */
+    private int storedHash(AsciiString key) {
+        final int hash = hashCodeComputer.hashCode(key);
+        return (hash == 0) ? 1 : hash;
+    }
+
+    private int hashIndex(int hash) {
+        return HashCodeComputer.computeModPowerOfTwoHashCode(hash, lengthMask + 1);
+    }
+
+    private boolean isEmpty(int idx) {
+        return UNSAFE.getInt(block(idx)) == 0;
+    }
+
+    private boolean keyEquals(int idx, long header, AsciiString key) {
+        final long b = block(idx);
+        return UNSAFE.getLong(b) == header
+                && bytesEqual(key.getArray(), key.getAddress(), null, b + HEADER, key.getLength());
+    }
+
+    /** @return the slot holding the key, or {@code ~slot} of the empty slot that ends its probe sequence */
+    private int find(int hash, AsciiString key) {
+        final long header = header(hash, key.getLength());
+        for (int idx = hashIndex(hash); ; idx = (idx + 1) & lengthMask) {
+            if (isEmpty(idx))
+                return ~idx;
+            if (keyEquals(idx, header, key))
+                return idx;
         }
     }
 
-    protected void putNewNoSpaceCheck(DataPayload entry) {
-        int hidx = nextFree(hashIndex(entry.getKey()));
-
-        count++;
-        setEntry(entry, entry.getKey(), hidx);
-    }
-
-    protected final boolean isFilled(int idx) {
-        return (entries[idx] != null);
-    }
-
-    protected final boolean isEmpty(int idx) {
-        return (entries[idx] == null);
-    }
-
-    protected void free(int idx) {
-        count--;
-        entries[idx].setInCachePosition(-1);
-        entries[idx] = null;
-
-        compactChain(idx);
-    }
-
-    private void compactChain(int deletedIdx) {
-        int curIdx = deletedIdx;
-
-        while (true) {
-            curIdx = (curIdx + 1) & lengthMask;
-            if (isEmpty(curIdx)) {
-                break;
-            }
-
-            DataPayload entry = entries[curIdx];
-            AsciiString key = entry.getKey();
-            int hidx = hashIndex(key);
-            if ((curIdx < hidx && (hidx <= deletedIdx || deletedIdx <= curIdx)) ||
-                    (hidx <= deletedIdx && deletedIdx <= curIdx)) {
-                setEntry(entry, key, deletedIdx);
-                entries[curIdx] = null;
-                deletedIdx = curIdx;
-            }
-        }
-    }
-
-    protected boolean keyEquals(AsciiString a, int idx) {
-        if (a == null) {
-            return isEmpty(idx);
-        }
-        return compareKeys(a, idx);
-    }
-
-    protected int find(AsciiString key) {
-        return (find(hashIndex(key), key));
-    }
-
-    protected int find(int hidx, AsciiString key) {
-        int attempts = 0;
-        for (; attempts < entries.length && isFilled(hidx); hidx = (hidx + 1) & lengthMask, attempts++) {
-            if (keyEquals(key, hidx)) {
-                return hidx;
-            }
-        }
-        return NULL;
-    }
-
-    protected int hashIndex(AsciiString key) {
-        return (hashCodeComputer.modPowerOfTwoHashCode(key, entries.length));
+    private void store(int idx, int hash, AsciiString key, DataPayload entry) {
+        final long b = block(idx);
+        UNSAFE.putLong(b, header(hash, key.getLength()));
+        UNSAFE.copyMemory(key.getArray(), key.getAddress(), null, b + HEADER, key.getLength());
+        entries[idx] = entry;
+        entry.setInCachePosition(idx);
     }
 
     @Override
     public boolean putIfEmpty(DataPayload entry) {
-        AsciiString key = entry.getKey();
-        int hidx = hashIndex(key);
-        int idx = find(hidx, key);
+        final AsciiString key = entry.getKey();
+        if (key.getLength() > maxKeyLength)
+            throw new IllegalArgumentException("Key longer than " + maxKeyLength + " bytes: " + key);
+        if (count >= threshold)
+            resizeTable((lengthMask + 1) * 2);
 
-        if (idx != NULL) {
+        final int hash = storedHash(key);
+        final int idx = find(hash, key);
+        if (idx >= 0)
             return false;
-        }
 
-        if (count * 100 >= entries.length * loadFactor) {
-            resizeTable(entries.length * 2);
-            hidx = hashIndex(key);
-        }
-
-        putEntry(entry, key, hidx);
+        store(~idx, hash, key, entry);
+        count++;
         return true;
     }
 
     @Override
     public DataPayload get(AsciiString key) {
-        int pos = find(key);
-
-        return (pos == NULL) ? null : entries[pos];
-    }
-
-    protected void putEntry(DataPayload entry, AsciiString key, int hidx) {
-        hidx = nextFree(hidx);
-        count++;
-        setEntry(entry, key, hidx);
-    }
-
-    protected void displaceOldestInactiveOrderIfQueueFull() {
-        if (inactiveDataQueue.isFull()) {
-            DataPayload oldestEntry = inactiveDataQueue.take();
-            free(oldestEntry.getInCachePosition());
-        }
+        if (key.getLength() > maxKeyLength)
+            return null;
+        final int idx = find(storedHash(key), key);
+        return (idx < 0) ? null : entries[idx];
     }
 
     @Override
     public void deactivate(DataPayload entry) {
-        assert find(entry.getKey()) != NULL;
+        assert get(entry.getKey()) != null;
 
-        displaceOldestInactiveOrderIfQueueFull();
+        if (inactiveDataQueue.isFull())
+            free(inactiveDataQueue.take().getInCachePosition());
         inactiveDataQueue.put(entry);
+    }
+
+    private void free(int idx) {
+        final DataPayload[] es = entries;
+        final long blockSize = 1L << blockShift;
+
+        es[idx].setInCachePosition(-1);
+        count--;
+
+        int hole = idx;
+        for (int cur = (idx + 1) & lengthMask; ; cur = (cur + 1) & lengthMask) {
+            final int hash = UNSAFE.getInt(block(cur));
+            if (hash == 0)
+                break;
+            final int probeDistance = (cur - hashIndex(hash)) & lengthMask;
+            final int holeDistance = (cur - hole) & lengthMask;
+            if (probeDistance >= holeDistance) { // the hole lies in [home, cur): the entry may move into it
+                UNSAFE.copyMemory(block(cur), block(hole), blockSize);
+                final DataPayload moved = es[cur];
+                es[hole] = moved;
+                moved.setInCachePosition(hole);
+                hole = cur;
+            }
+        }
+        UNSAFE.putLong(block(hole), 0L); // empty: only the header is read before the key bytes
+        es[hole] = null;
+    }
+
+    /** Rehashes from the stored hashes: no key is read and no hash is recomputed. */
+    private void resizeTable(int newCapacity) {
+        final long oldAddress = memory.address;
+        final long oldBase = base;
+        final DataPayload[] oldEntries = entries;
+        final long blockSize = 1L << blockShift;
+
+        allocTable(newCapacity);
+        for (int i = 0; i < oldEntries.length; i++) {
+            final long src = oldBase + ((long) i << blockShift);
+            final int hash = UNSAFE.getInt(src);
+            if (hash == 0)
+                continue;
+            int idx = hashIndex(hash);
+            while (!isEmpty(idx))
+                idx = (idx + 1) & lengthMask;
+            UNSAFE.copyMemory(src, block(idx), blockSize);
+            entries[idx] = oldEntries[i];
+            entries[idx].setInCachePosition(idx);
+        }
+        UNSAFE.freeMemory(oldAddress);
     }
 
     @Override
     public int capacity() {
-        return entries.length;
+        return lengthMask + 1;
     }
 
     @Override
-    public int size () {
+    public int size() {
         return count;
     }
 }

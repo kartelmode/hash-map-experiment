@@ -44,6 +44,12 @@ class HashMapsTest {
                         new RobinHoodHashMap(active, inactive, HASH_COMPUTER)),
                 new CacheFactory("StoredHashLinearProbingHashMap", (active, inactive) ->
                         new StoredHashLinearProbingHashMap(active, inactive, HASH_COMPUTER)),
+                new CacheFactory("InlineKeyLinearProbingHashMap", (active, inactive) ->
+                        new InlineKeyLinearProbingHashMap(active, inactive, HASH_COMPUTER)),
+                new CacheFactory("RawLinearProbingHashMap", (active, inactive) ->
+                        new RawLinearProbingHashMap(active, inactive, HASH_COMPUTER)),
+                new CacheFactory("NativeLinearProbingHashMap", (active, inactive) ->
+                        new NativeLinearProbingHashMap(active, inactive, HASH_COMPUTER)),
                 new CacheFactory("JavaHashMap", JavaHashMap::new)
         );
     }
@@ -371,6 +377,42 @@ class HashMapsTest {
     void fuzzyTest_storedHashLinearProbing(int maxInactiveDataCount, int totalEntries) {
         fuzzyTestImpl(new StoredHashLinearProbingHashMap(16, maxInactiveDataCount, HASH_COMPUTER),
                 maxInactiveDataCount, totalEntries);
+    }
+
+    @ParameterizedTest(name = "fuzzyTest InlineKeyLinearProbingHashMap [maxInactive={0}, totalEntries={1}]")
+    @CsvSource({"1,200", "1,666", "4,666", "32,200", "32,666"})
+    void fuzzyTest_inlineKeyLinearProbing(int maxInactiveDataCount, int totalEntries) {
+        fuzzyTestImpl(new InlineKeyLinearProbingHashMap(16, maxInactiveDataCount, HASH_COMPUTER),
+                maxInactiveDataCount, totalEntries);
+    }
+
+    @ParameterizedTest(name = "fuzzyTest InlineKeyLinearProbingHashMap, hash {0} [maxInactive={2}]")
+    @MethodSource("degenerateHashesWithInactive")
+    void fuzzyTest_inlineKeyLinearProbing_degenerateHash(String name, HashCodeComputer hash, int maxInactiveDataCount) {
+        fuzzyTestImpl(new InlineKeyLinearProbingHashMap(16, maxInactiveDataCount, hash), maxInactiveDataCount, 300);
+    }
+
+    @ParameterizedTest(name = "fuzzyTest RawLinearProbingHashMap, hash {0} [maxInactive={2}]")
+    @MethodSource("degenerateHashesWithInactive")
+    void fuzzyTest_rawLinearProbing_degenerateHash(String name, HashCodeComputer hash, int maxInactiveDataCount) {
+        fuzzyTestImpl(new RawLinearProbingHashMap(16, maxInactiveDataCount, hash), maxInactiveDataCount, 300);
+    }
+
+    @ParameterizedTest(name = "fuzzyTest NativeLinearProbingHashMap, hash {0} [maxInactive={2}]")
+    @MethodSource("degenerateHashesWithInactive")
+    void fuzzyTest_nativeLinearProbing_degenerateHash(String name, HashCodeComputer hash, int maxInactiveDataCount) {
+        fuzzyTestImpl(new NativeLinearProbingHashMap(16, maxInactiveDataCount, hash), maxInactiveDataCount, 300);
+    }
+
+    @Test
+    @DisplayName("RawLinearProbingHashMap: rejects keys longer than its blocks")
+    void raw_rejectsTooLongKey() {
+        Cache cache = RawLinearProbingHashMap.withTableCapacity(16, 4, HASH_COMPUTER, 50, 24);
+        String max = "x".repeat(24), tooLong = "x".repeat(25);
+        assertTrue(cache.putIfEmpty(new DataPayload(max)));
+        assertNotNull(cache.get(new AsciiString(max)));
+        assertThrows(IllegalArgumentException.class, () -> cache.putIfEmpty(new DataPayload(tooLong)));
+        assertNull(cache.get(new AsciiString(tooLong)));
     }
 
     /** Degenerate hashes: long clusters, wrap-around at the table end, and a computed hash of 0 (the empty marker). */

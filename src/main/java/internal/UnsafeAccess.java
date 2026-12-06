@@ -29,6 +29,26 @@ public class UnsafeAccess {
         UNSAFE = unsafe;
     }
 
+    /** Compares {@code length} bytes at {@code (a, aOffset)} and {@code (b, bOffset)}; a null base means an absolute address. */
+    public static boolean bytesEqual(Object a, long aOffset, Object b, long bOffset, int length) {
+        int i = 0;
+        for (; i + 8 <= length; i += 8) {
+            if (UNSAFE.getLong(a, aOffset + i) != UNSAFE.getLong(b, bOffset + i))
+                return false;
+        }
+        if (i + 4 <= length) {
+            if (UNSAFE.getInt(a, aOffset + i) != UNSAFE.getInt(b, bOffset + i))
+                return false;
+            i += 4;
+        }
+        if (i + 2 <= length) {
+            if (UNSAFE.getShort(a, aOffset + i) != UNSAFE.getShort(b, bOffset + i))
+                return false;
+            i += 2;
+        }
+        return i == length || UNSAFE.getByte(a, aOffset + i) == UNSAFE.getByte(b, bOffset + i);
+    }
+
     /**
      * This method is completely unsafe, so please use with care.
      */

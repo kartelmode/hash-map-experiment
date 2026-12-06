@@ -38,7 +38,7 @@ public class HashMapBenchmark {
     @Param({"xxHash", "default", "unrolledDefault", "nativeHash", "vectorizedDefaultHash"})
     private String hashStrategy = "xxHash";
 
-    @Param({"chaining", "linearprobe", "storedHashLinearprobe", "robinhood", "nativeLinearprobe", "rawLinearprobe", "javaUtil"})
+    @Param({"chaining", "linearprobe", "storedHashLinearprobe", "inlineKeyLinearprobe", "robinhood", "nativeLinearprobe", "rawLinearprobe", "javaUtil"})
     private String mapClass = "javaUtil";
 
     @Param({"number", "fixed_prefix", "uuid"})
@@ -378,9 +378,12 @@ public class HashMapBenchmark {
             case "chaining" -> new ChainingHashMap(tableCapacity, maxInactiveKeys, hash);
             case "linearprobe" -> LinearProbingHashMap.withTableCapacity(tableCapacity, maxInactiveKeys, hash, NO_RESIZE_LOAD_FACTOR);
             case "storedHashLinearprobe" -> StoredHashLinearProbingHashMap.withTableCapacity(tableCapacity, maxInactiveKeys, hash, NO_RESIZE_LOAD_FACTOR);
+            case "inlineKeyLinearprobe" -> InlineKeyLinearProbingHashMap.withTableCapacity(tableCapacity, maxInactiveKeys, hash, NO_RESIZE_LOAD_FACTOR);
             case "robinhood" -> RobinHoodHashMap.withTableCapacity(tableCapacity, maxInactiveKeys, hash, NO_RESIZE_LOAD_FACTOR);
             case "nativeLinearprobe" -> NativeLinearProbingHashMap.withTableCapacity(tableCapacity, maxInactiveKeys, hash, noResizePercent);
-            case "rawLinearprobe" -> RawLinearProbingHashMap.withTableCapacity(tableCapacity, maxInactiveKeys, hash, noResizePercent);
+            // blocks sized to the longest key: number 13 B, fixed_prefix 22 B -> 32 B blocks; uuid 36 B -> 64 B blocks
+            case "rawLinearprobe" -> RawLinearProbingHashMap.withTableCapacity(tableCapacity, maxInactiveKeys, hash, noResizePercent,
+                    "uuid".equals(keyNaming) ? 36 : 24);
             // HashMap: table = tableCapacity buckets (a power of two), resized at its default load factor 0.75
             case "javaUtil" -> new JavaHashMap(tableCapacity, maxInactiveKeys);
             default -> throw new IllegalArgumentException(cacheClass);
