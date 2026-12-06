@@ -51,6 +51,14 @@ public class HashMapBenchmark {
     @Param({"0.5"})
     private double loadFactor = 0.5;
 
+    /**
+     * Approximate heap footprint of one order (payload + key + body), like Ember's order data. Each payload's body is
+     * allocated right after its key and payload, so orders are spread over memory as in production; 0 = bare payloads
+     * (about 90 B: payload, key and key bytes only).
+     */
+    @Param({"1024"})
+    private int payloadSize = 1024;
+
     private static final float NO_RESIZE_LOAD_FACTOR = 0.75f;
 
     /** Fixed seed so that every fork/configuration sees the same allocation order. */
@@ -114,7 +122,8 @@ public class HashMapBenchmark {
 
         final DataPayload[] allocationOrder = new DataPayload[KEY_UNIVERSE_SIZE];
         for (int j = 0; j < KEY_UNIVERSE_SIZE; j++) {
-            allocationOrder[j] = new DataPayload(keyNamingStrategy.formatKey(permutation[j] + BASE_KEY_ID));
+            final AsciiString key = keyNamingStrategy.formatKey(permutation[j] + BASE_KEY_ID);
+            allocationOrder[j] = (payloadSize > 0) ? new OrderPayload(key, payloadSize) : new DataPayload(key);
         }
 
         System.gc(); // tenure the payloads in allocation (= shuffled) order
