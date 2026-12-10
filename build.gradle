@@ -61,6 +61,7 @@ String awsUser   = 'ec2-user'
 String remoteDir = "/home/${awsUser}/jmh"
 String jmhArgs   = findProperty('jmhArgs')
 String jmhProf   = findProperty('jmhProf') ?: ''
+String jmhCpus   = findProperty('jmhCpus') // e.g. 3 or 2-3: taskset pins the JMH host and its forks (affinity is inherited)
 
 ssh.settings {
     knownHosts = allowAnyHosts
@@ -110,7 +111,7 @@ tasks.register('remoteJmh') {
                     source ~/.bash_profile 2>/dev/null || true
                     pkill -9 java || true
                     cd ${remoteDir} && \
-                    java --add-modules=jdk.incubator.vector \
+                    ${jmhCpus ? 'taskset -c ' + jmhCpus + ' ' : ''}java --add-modules=jdk.incubator.vector \
                          --add-opens=java.base/java.lang=ALL-UNNAMED \
                          --add-opens=java.base/java.nio=ALL-UNNAMED \
                          -jar bench.jar ${jmhProf ? '-prof ' + jmhProf : ''} -rf json -rff results.json ${jmhArgs ?: ''}
